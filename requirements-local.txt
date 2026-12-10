@@ -1,0 +1,9 @@
+# 本機 CPU 開發、驗證與排版依賴（不需 GPU / PyTorch）
+pydantic>=2.7,<3.0
+Pillow>=10.3
+PyYAML>=6.0
+pytest>=8.0
+
+# 選用：若要在 Stage 1 實際呼叫 LLM API，取消下方對應套件註解
+# google-genai>=1.0.0
+# openai>=1.50.0

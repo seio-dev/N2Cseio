@@ -1,0 +1,12 @@
+# Colab GPU 算圖環境依賴（由 notebooks/colab_runner.ipynb 安裝）
+pydantic>=2.7,<3.0
+Pillow>=10.3
+PyYAML>=6.0
+accelerate>=1.0.0
+transformers>=4.49.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+safetensors>=0.4.5
+huggingface_hub>=0.27.0
+# FLUX.1-Kontext / Qwen-Image-Edit 需新版 diffusers
+diffusers>=0.34.0

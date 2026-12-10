@@ -1,0 +1,69 @@
+# novel2comic 專案全域設定
+# 本機開發/編排 (Antigravity CPU) + Colab 純算圖 (GPU) + Google Drive 狀態與資產庫
+
+workspace:
+  # 本機預設工作區目錄（相對於專案根目錄）
+  local_root: "workspace"
+  # Colab 掛載 Google Drive 後的工作區目錄
+  colab_root: "/content/drive/MyDrive/novel2comic_workspace"
+  # Hugging Face 權重快取子目錄（位於 workspace 根目錄下）
+  hf_cache_subdir: "hf_cache"
+  # 專案章節子目錄（位於 workspace 根目錄下）
+  projects_subdir: "projects"
+
+llm:
+  # 支援: "gemini" (google-genai) | "openai" (OpenAI 相容 API)
+  provider: "gemini"
+  model: "gemini-2.5-pro"
+  temperature: 0.4
+  max_retries: 3
+  # 系統提示詞路徑（相對於專案根目錄）
+  storyboard_prompt_path: "configs/prompts/stage1_storyboard.md"
+  style_guidelines_path: "configs/prompts/style_guidelines.md"
+
+renderer:
+  # 支援: "flux_kontext" | "qwen_image_edit"
+  backend: "flux_kontext"
+  model_id: "black-forest-labs/FLUX.1-Kontext-dev"
+  # 若改用 Qwen-Image-Edit，將 backend 改為 qwen_image_edit 並改為 Qwen/Qwen-Image-Edit
+  anchor_model_id: "black-forest-labs/FLUX.1-Kontext-dev"
+  # VRAM >= 40GB (A100) 直接 .to("cuda")；否則 (L4 22.5GB) 啟用 model_cpu_offload
+  direct_cuda_vram_gb: 40
+  guidance_scale: 2.5
+  num_inference_steps: 28
+  # 角色定妝照預設解析度
+  anchor_width: 768
+  anchor_height: 1024
+  # 雙角參考圖拼接統一高度與間距
+  ref_stitch_target_h: 768
+  ref_stitch_gap_px: 16
+  # Colab 單次執行時間安全上限（分鐘），超時自動收尾以便釋放機器
+  max_runtime_minutes: 90
+  # 是否要求所有出場角色皆須 locked: true 才允許批次算圖
+  require_locked_anchors: true
+
+composer:
+  # 漫畫輸出頁解析度（標準 B5 / A4 比例）
+  page_width: 1400
+  page_height: 2000
+  margin_px: 48
+  gutter_px: 24
+  border_width_px: 4
+  background_color: [255, 255, 255]
+  border_color: [20, 20, 20]
+  # 對話框與字體設定
+  font_size: 26
+  narration_font_size: 24
+  line_spacing: 8
+  bubble_padding_x: 18
+  bubble_padding_y: 12
+  # 優先搜尋的繁體中文字型路徑（跨 Windows / Linux / Colab）
+  font_candidates:
+    - "assets/fonts/NotoSansTC-Regular.ttf"
+    - "C:/Windows/Fonts/msjhbd.ttc"
+    - "C:/Windows/Fonts/msjh.ttc"
+    - "C:/Windows/Fonts/NotoSansTC-VF.ttf"
+    - "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+    - "/usr/share/fonts/truetype/noto/NotoSansTC-Regular.ttf"
+    - "/usr/share/fonts/truetype/arphic/uming.ttc"
+  export_pdf: true

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "novel2comic"
+version = "0.1.0"
+description = "Hybrid local-orchestration + Colab GPU rendering pipeline for converting novels into consistent comics"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.7,<3.0",
+    "Pillow>=10.3",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+llm = ["google-genai>=1.0.0", "openai>=1.50.0"]
+colab = [
+    "diffusers>=0.34.0",
+    "transformers>=4.49.0",
+    "accelerate>=1.0.0",
+    "safetensors>=0.4.5",
+    "sentencepiece>=0.2.0",
+    "huggingface_hub>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
