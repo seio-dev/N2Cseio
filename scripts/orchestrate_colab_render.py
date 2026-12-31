@@ -3,11 +3,12 @@
 
 Follows `colab-cli-gpu-orchestrator` rules:
 - Pure Python stdlib (zero third-party dependencies in WSL2 Ubuntu system Python).
-- Tiered GPU acquisition strictly: A100 -> G4 (RTX PRO 6000) -> L4 (NEVER T4).
+- Tiered GPU acquisition: A100 -> G4 (RTX PRO 6000) -> L4 -> T4 (--high-mem, 4-bit NF4).
 - Zero interactive Drive OAuth: transfers storyboard, anchors, manifest, and panels
   directly via Jupyter Contents HTTP API (`colab upload` / `colab download` / `colab rm`).
 - Live panel streaming with pure-stdlib PNG integrity validation & atomic commits.
-- Background premium GPU upgrade poller when on L4 with 4-step zero-collision handoff.
+- Background higher-tier GPU upgrade poller when on L4 (polls A100/G4) or T4
+  (polls A100/G4/L4) with 4-step zero-collision handoff.
 - Live session reuse on restart, WebSocket disconnect auto-recovery, Telegram alerts,
   and guaranteed `colab stop` cleanup on exit/signal.
 """
@@ -42,11 +43,12 @@ REMOTE_TOKEN_FILE = f"{REMOTE_JOB_ROOT}/.hf_token"
 DEFAULT_REPO_URL = "https://github.com/seio-dev/N2Cseio.git"
 TELEGRAM_CFG_PATH = Path("/mnt/c/Users/Seio/.gemini/config/telegram-notifier-config.json")
 
-# Strictly NO T4: only A100 -> G4 -> L4
+# Priority order: A100 -> G4 -> L4 -> T4 (--high-mem, 4-bit NF4 fallback)
 TIER_MARKERS: dict[str, tuple[str, ...]] = {
     "A100": ("A100",),
     "G4": ("RTX PRO 6000", "Blackwell"),
     "L4": ("L4",),
+    "T4": ("T4",),
 }
 FATAL_PATTERNS = (
     "insufficient",
@@ -217,6 +219,7 @@ class Novel2ComicOrchestrator:
         repo_root: Path,
         repo_url: str,
         allow_g4: bool = True,
+        allow_t4: bool = True,
         max_minutes: int = 90,
         session_prefix: str = "n2c",
     ) -> None:
@@ -225,6 +228,7 @@ class Novel2ComicOrchestrator:
         self.repo_url = repo_url
         self.allow_g4 = allow_g4
         self.g4_disabled = not allow_g4
+        self.allow_t4 = allow_t4
         self.max_minutes = max_minutes
         self.session_prefix = f"{session_prefix}-{project}"
 
@@ -401,7 +405,7 @@ class Novel2ComicOrchestrator:
             log(f"[PROBE] Unexpected output on {session}: {res.stdout.strip()[:200]}")
             return None, False
         dev_name, vram_str, unpacked_str = m.group(1), m.group(2), m.group(3)
-        for tier in ("A100", "G4", "L4"):
+        for tier in ("A100", "G4", "L4", "T4"):
             if device_matches_tier(dev_name, tier):
                 log(f"[PROBE] {session} verified: {tier} ({dev_name}, {vram_str} GB VRAM, repo={unpacked_str})")
                 return tier, unpacked_str == "True"
@@ -420,22 +424,30 @@ class Novel2ComicOrchestrator:
             return None
 
     def try_acquire_tier(self, tier: str, assign_retries: int = 0) -> str | None:
-        """Attempt to acquire a single GPU tier (never T4) with fast-fail streaming.
+        """Attempt to acquire a single GPU tier with fast-fail streaming.
 
+        For T4, always requests `--high-mem` (51 GB system RAM) so 4-bit NF4 quantization
+        does not OOM host memory during model loading.
         Sets official `COLAB_CLI_ASSIGN_RETRIES` (default 0 -> ~31s on 503 instead of 3m15s)
         and streams output via `Popen` to immediately terminate on 412 / TooManyAssignmentsError.
         """
         if tier == "G4" and self.g4_disabled:
             return None
+        if tier == "T4" and not self.allow_t4:
+            return None
         sess = f"{self.session_prefix}-{tier.lower()}-{int(time.time())}"
         t0 = time.monotonic()
-        log(f"[ACQUIRE] Requesting {tier} session '{sess}' (assign_retries={assign_retries})...")
+        cmd = [COLAB_BIN, "new", "--gpu", tier, "-s", sess]
+        if tier == "T4":
+            cmd.append("--high-mem")
+        label = f"{tier} (--high-mem)" if tier == "T4" else tier
+        log(f"[ACQUIRE] Requesting {label} session '{sess}' (assign_retries={assign_retries})...")
 
         env = os.environ.copy()
         env["COLAB_CLI_ASSIGN_RETRIES"] = str(assign_retries)
         env["COLAB_CLI_RETRY_BACKOFF"] = "5"
         proc = subprocess.Popen(
-            [COLAB_BIN, "new", "--gpu", tier, "-s", sess],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -515,7 +527,7 @@ class Novel2ComicOrchestrator:
             return None
 
         healthy: list[tuple[int, str, str]] = []
-        tier_rank = {"A100": 0, "G4": 1, "L4": 2}
+        tier_rank = {"A100": 0, "G4": 1, "L4": 2, "T4": 3}
         for sess in candidates:
             tier, _ = self.probe_session(sess)
             if tier:
@@ -542,9 +554,14 @@ class Novel2ComicOrchestrator:
         round_num = 0
         while not self.stop_requested.is_set():
             round_num += 1
-            tiers = ["A100", "L4"] if self.g4_disabled else ["A100", "G4", "L4"]
+            tiers = ["A100"]
+            if not self.g4_disabled:
+                tiers.append("G4")
+            tiers.append("L4")
+            if self.allow_t4:
+                tiers.append("T4")
             active = self.check_active_assignments()
-            log(f"[ACQUIRE] Round {round_num} (order: {' -> '.join(tiers)}, T4 excluded, active_assignments={active})...")
+            log(f"[ACQUIRE] Round {round_num} (order: {' -> '.join(tiers)}, active_assignments={active})...")
             hit_concurrent = False
             for tier in tiers:
                 sess = self.try_acquire_tier(tier, assign_retries=0)
@@ -560,7 +577,7 @@ class Novel2ComicOrchestrator:
                 log(f"[ACQUIRE] Concurrent limit hit; backing off {backoff}s before next round...")
             else:
                 backoff = 45 + random.randint(-15, 15)
-                log(f"[ACQUIRE] No A100/G4/L4 available in round {round_num}; sleeping {backoff}s...")
+                log(f"[ACQUIRE] No {'/'.join(tiers)} available in round {round_num}; sleeping {backoff}s...")
             time.sleep(backoff)
         raise RuntimeError("Stop requested before GPU acquired.")
 
@@ -670,9 +687,10 @@ sys.exit(proc.returncode)
             bufsize=1,
         )
 
-    def start_l4_upgrade_poller(
+    def start_upgrade_poller(
         self,
-        l4_session: str,
+        current_session: str,
+        current_tier: str,
         stop_poller: threading.Event,
     ) -> threading.Thread:
         def _poller() -> None:
@@ -681,8 +699,12 @@ sys.exit(proc.returncode)
             attempt = 0
             while not stop_poller.is_set() and not self.all_done_event.is_set():
                 attempt += 1
-                tiers = ["A100"] if self.g4_disabled else ["A100", "G4"]
-                log(f"[BG-PREMIUM] Attempt #{attempt} polling {' -> '.join(tiers)}...")
+                tiers = ["A100"]
+                if not self.g4_disabled:
+                    tiers.append("G4")
+                if current_tier == "T4":
+                    tiers.append("L4")
+                log(f"[BG-UPGRADE] Attempt #{attempt} (on {current_tier}) polling {' -> '.join(tiers)}...")
                 hit_concurrent = False
                 for tier in tiers:
                     if stop_poller.is_set() or self.all_done_event.is_set():
@@ -690,13 +712,13 @@ sys.exit(proc.returncode)
                     new_sess = self.try_acquire_tier(tier)
                     if new_sess == "CONCURRENT_LIMIT":
                         hit_concurrent = True
-                        continue
+                        break
                     if not new_sess:
-                        time.sleep(5)
+                        time.sleep(3)
                         continue
 
                     if self.all_done_event.is_set() or not self.remaining_panel_ids():
-                        log(f"[BG-PREMIUM] Work already done; releasing newly acquired {tier} ({new_sess})")
+                        log(f"[BG-UPGRADE] Work already done; releasing newly acquired {tier} ({new_sess})")
                         self.stop_session(new_sess)
                         return
 
@@ -704,11 +726,11 @@ sys.exit(proc.returncode)
                         if self.migrated_to is not None or self.all_done_event.is_set():
                             self.stop_session(new_sess)
                             return
-                        log(f"[HANDOFF] Acquired {tier} ({new_sess})! Initiating 4-step live migration from L4 ({l4_session})...")
-                        send_telegram(f"novel2comic ({self.project}): Upgrading L4 -> {tier} ({new_sess})")
-                        # Step 1: Signal L4 graceful stop
-                        self.signal_graceful_stop(l4_session)
-                        # Step 2: Prepare A100/G4 in parallel while L4 finishes its in-flight panel
+                        log(f"[HANDOFF] Acquired {tier} ({new_sess})! Initiating 4-step live migration from {current_tier} ({current_session})...")
+                        send_telegram(f"novel2comic ({self.project}): Upgrading {current_tier} -> {tier} ({new_sess})")
+                        # Step 1: Signal current session graceful stop
+                        self.signal_graceful_stop(current_session)
+                        # Step 2: Prepare upgraded tier in parallel while current finishes its in-flight panel
                         try:
                             self.prepare_session(new_sess)
                             self.migrated_to = (new_sess, tier)
@@ -722,7 +744,7 @@ sys.exit(proc.returncode)
                 if stop_poller.wait(wait_s):
                     return
 
-        t = threading.Thread(target=_poller, name="bg-premium-poller", daemon=True)
+        t = threading.Thread(target=_poller, name="bg-upgrade-poller", daemon=True)
         t.start()
         return t
 
@@ -742,9 +764,10 @@ sys.exit(proc.returncode)
         self.start_downloader()
         self.state_label = "starting"
         self.write_status()
+        order_label = "A100->G4->L4->T4(NF4)" if self.allow_t4 else "A100->G4->L4"
         send_telegram(
             f"novel2comic ({self.project}): Starting Colab CLI Stage 3 "
-            f"({len(self.remaining_panel_ids())}/{len(self.all_panel_ids)} panels remaining, A100->G4->L4, no T4)"
+            f"({len(self.remaining_panel_ids())}/{len(self.all_panel_ids)} panels remaining, {order_label})"
         )
 
         try:
@@ -778,8 +801,8 @@ sys.exit(proc.returncode)
 
                 stop_poller = threading.Event()
                 poller_thread: threading.Thread | None = None
-                if tier == "L4":
-                    poller_thread = self.start_l4_upgrade_poller(session, stop_poller)
+                if tier in ("L4", "T4"):
+                    poller_thread = self.start_upgrade_poller(session, tier, stop_poller)
 
                 rc = self.stream_worker(session, order=next_order)
                 stop_poller.set()
@@ -847,6 +870,7 @@ def main() -> None:
     )
     parser.add_argument("--repo-url", default=DEFAULT_REPO_URL, help="Git remote URL for Colab clone/pull")
     parser.add_argument("--no-g4", action="store_true", help="Disable G4 RTX PRO 6000 tier")
+    parser.add_argument("--no-t4", action="store_true", help="Disable T4 --high-mem 4-bit NF4 fallback tier")
     parser.add_argument("--max-minutes", type=int, default=90, help="Per-session safety timeout in minutes")
     args = parser.parse_args()
 
@@ -867,6 +891,7 @@ def main() -> None:
         repo_root=repo_root,
         repo_url=args.repo_url,
         allow_g4=not args.no_g4,
+        allow_t4=not args.no_t4,
         max_minutes=args.max_minutes,
     )
 

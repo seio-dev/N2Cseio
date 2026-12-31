@@ -156,19 +156,75 @@ class ConsistencyRenderer:
             else:
                 vram_gb = 0.0
 
-        if backend == "qwen_image_edit":
-            from diffusers import QwenImageEditPipeline
+        self.low_vram_nf4 = 0.0 < vram_gb < 20.0
+        if self.low_vram_nf4:
+            # T4 (15GB VRAM, Turing sm_75): use 4-bit NF4 + float16 + CPU offload + VAE tiling
+            from diffusers import BitsAndBytesConfig as DiffusersBitsAndBytesConfig
+            from diffusers.quantizers import PipelineQuantizationConfig
+            from transformers import BitsAndBytesConfig as TransformersBitsAndBytesConfig
 
-            self.pipe = QwenImageEditPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
-        else:
-            from diffusers import FluxKontextPipeline
+            compute_dtype = torch.float16
+            if backend == "qwen_image_edit":
+                from diffusers import QwenImageEditPipeline
 
-            self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+                quant_config = PipelineQuantizationConfig(
+                    quant_mapping={
+                        "transformer": DiffusersBitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=compute_dtype,
+                        ),
+                    }
+                )
+                print(f"[stage3] Low-VRAM mode ({vram_gb:.1f} GB): loading {model_id} in 4-bit NF4 (fp16)...", flush=True)
+                self.pipe = QwenImageEditPipeline.from_pretrained(
+                    model_id,
+                    quantization_config=quant_config,
+                    torch_dtype=compute_dtype,
+                )
+            else:
+                from diffusers import FluxKontextPipeline
 
-        if vram_gb >= direct_cuda_vram_gb:
-            self.pipe.to("cuda")
-        else:
+                quant_config = PipelineQuantizationConfig(
+                    quant_mapping={
+                        "transformer": DiffusersBitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=compute_dtype,
+                        ),
+                        "text_encoder_2": TransformersBitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=compute_dtype,
+                        ),
+                    }
+                )
+                print(f"[stage3] Low-VRAM mode ({vram_gb:.1f} GB): loading {model_id} in 4-bit NF4 (fp16)...", flush=True)
+                self.pipe = FluxKontextPipeline.from_pretrained(
+                    model_id,
+                    quantization_config=quant_config,
+                    torch_dtype=compute_dtype,
+                )
             self.pipe.enable_model_cpu_offload()
+            if hasattr(self.pipe, "vae") and self.pipe.vae is not None:
+                if hasattr(self.pipe.vae, "enable_tiling"):
+                    self.pipe.vae.enable_tiling()
+                if hasattr(self.pipe.vae, "enable_slicing"):
+                    self.pipe.vae.enable_slicing()
+        else:
+            if backend == "qwen_image_edit":
+                from diffusers import QwenImageEditPipeline
+
+                self.pipe = QwenImageEditPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+            else:
+                from diffusers import FluxKontextPipeline
+
+                self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+
+            if vram_gb >= direct_cuda_vram_gb:
+                self.pipe.to("cuda")
+            else:
+                self.pipe.enable_model_cpu_offload()
 
     def render_panel(
         self,
