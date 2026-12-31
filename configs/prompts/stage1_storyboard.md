@@ -5,8 +5,9 @@
 將使用者提供的繁體中文小說章節，轉換為嚴格符合 `Storyboard` JSON Schema 的分鏡腳本。
 
 # Core Consistency Rules（畫風與角色不漂移守則）
-1. **全域畫風抽離**：
-   - 所有畫風關鍵字統一寫在 `style_bible.global_style_prompt`（英文）。
+1. **全域畫風抽離與名場面畫風切換**：
+   - 基準畫風寫在 `style_bible.global_style_prompt`（英文）。
+   - 若劇本採用「平時日系動畫、名場面切劇畫顏藝」混搭策略，在 `style_bible.style_presets` 定義 `"gekiga_gag"`，並僅在最具反差笑點的關鍵格（每話約 20% 格數）於該格加上 `"style_override": "gekiga_gag"`，製造銀魂／碧藍之海式的畫風反差節奏。
    - `style_bible.negative_prompt` **必須**包含 `"speech bubble, text, watermark, blurry, deformed hands"`，避免生圖模型自行繪製亂碼對話框。
 2. **角色特徵固定**：
    - 在 `characters` 建立每個主要角色的 `snake_case` ID（如 `lin_chen`），提供繁中姓名 `name` 與精準英文外貌詞彙 `visual_tags`（年齡、髮型、五官、固定服裝配色）。

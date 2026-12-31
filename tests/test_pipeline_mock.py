@@ -198,3 +198,59 @@ def test_layout_slot_templates() -> None:
         for x0, y0, x1, y1 in slots:
             assert x1 > x0 and y1 > y0
             assert x0 >= 48 and y0 >= 48 and x1 <= 1352 and y1 <= 1952
+
+
+def test_per_panel_style_override_and_anchor_override(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    run_stage1(project="ch01", workspace=workspace, mock=True)
+    run_stage2(project="ch01", workspace=workspace, mock=True, lock_all=True)
+
+    proj_dir = workspace / "projects" / "ch01"
+    sb_path = proj_dir / "storyboard.json"
+    gekiga_anchor = proj_dir / "anchors" / "lin_chen_gekiga.png"
+    Image.new("RGB", (768, 1024), (20, 20, 25)).save(gekiga_anchor)
+
+    raw_sb = json.loads(sb_path.read_text(encoding="utf-8"))
+    raw_sb["style_bible"]["style_presets"] = {
+        "gekiga_gag": "Dramatic Japanese gekiga manga style, heavy bold ink hatching"
+    }
+    raw_sb["characters"]["lin_chen"]["anchor_overrides"] = {
+        "gekiga_gag": "anchors/lin_chen_gekiga.png"
+    }
+    raw_sb["pages"][0]["panels"][1]["style_override"] = "gekiga_gag"
+    atomic_save_json(sb_path, raw_sb)
+
+    seen_prompts: dict[str, str] = {}
+    seen_ref_pixels: dict[str, tuple[int, int, int]] = {}
+
+    class SpyRenderer(MockPanelRenderer):
+        def render_panel(
+            self,
+            prompt: str,
+            negative_prompt: str,
+            ref_image: Image.Image | None,
+            width: int,
+            height: int,
+            seed: int,
+            panel_meta: dict[str, Any] | None = None,
+        ) -> Image.Image:
+            pid = str((panel_meta or {}).get("panel_id"))
+            seen_prompts[pid] = prompt
+            if ref_image is not None:
+                seen_ref_pixels[pid] = ref_image.getpixel((10, 10))
+            return super().render_panel(
+                prompt, negative_prompt, ref_image, width, height, seed, panel_meta
+            )
+
+    stats = run_stage3(project="ch01", workspace=workspace, mock=True, renderer_override=SpyRenderer())
+    assert stats.rendered == 3
+    assert "Dramatic Japanese gekiga manga style" in seen_prompts["p001_02"]
+    assert "Japanese seinen manga style" in seen_prompts["p001_01"]
+    assert seen_ref_pixels["p001_02"] == (20, 20, 25)
+
+    # Modifying ONLY the gekiga anchor invalidates ONLY p001_02
+    Image.new("RGB", (768, 1024), (210, 30, 30)).save(gekiga_anchor)
+    stats_after = run_stage3(project="ch01", workspace=workspace, mock=True)
+    assert stats_after.rendered == 1
+    assert stats_after.skipped == 2
+

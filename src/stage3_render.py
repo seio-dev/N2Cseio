@@ -218,10 +218,15 @@ def _resolve_reference_inputs(
                 return [ref_path], im.convert("RGB")
         return [], None
 
-    anchor_paths = [
-        project_dir / storyboard.characters[cid].anchor_image
-        for cid in panel.characters_present
-    ]
+    anchor_paths: list[Path] = []
+    for cid in panel.characters_present:
+        char = storyboard.characters[cid]
+        rel_anchor = (
+            char.anchor_overrides.get(panel.style_override, char.anchor_image)
+            if panel.style_override
+            else char.anchor_image
+        )
+        anchor_paths.append(project_dir / rel_anchor)
     for path in anchor_paths:
         if not path.exists():
             raise FileNotFoundError(

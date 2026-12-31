@@ -62,6 +62,10 @@ class PanelSpec(BaseModel):
     shot_type: str = Field(..., min_length=1)
     prompt: str = Field(..., min_length=1)
     seed: int = Field(..., ge=0)
+    style_override: str | None = Field(
+        default=None,
+        description="Optional preset key in style_bible.style_presets (or literal style prompt) overriding global_style_prompt for this panel",
+    )
     dialogues: list[DialogueItem] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -104,6 +108,10 @@ class CharacterSpec(BaseModel):
     name: str = Field(..., min_length=1)
     visual_tags: str = Field(..., min_length=1)
     anchor_image: str = Field(..., min_length=1, description="Path relative to project directory")
+    anchor_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional map of style_override key -> alternate anchor image path (e.g. {'gekiga_gag': 'anchors/leeway_gekiga.png'})",
+    )
     seed: int = Field(..., ge=0)
     locked: bool = Field(default=False)
 
@@ -114,6 +122,10 @@ class StyleBible(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     global_style_prompt: str = Field(..., min_length=1)
+    style_presets: dict[str, str] = Field(
+        default_factory=dict,
+        description="Named per-panel style overrides (e.g. 'gekiga_gag' for dramatic comedy close-ups)",
+    )
     negative_prompt: str = Field(
         default="3d render, photorealistic, blurry, deformed hands, watermark, speech bubble, text"
     )

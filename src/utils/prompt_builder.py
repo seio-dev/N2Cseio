@@ -29,10 +29,21 @@ def build_anchor_prompt(character: CharacterSpec, storyboard: Storyboard) -> tup
     return positive, negative
 
 
+def resolve_panel_style_prompt(panel: PanelSpec, storyboard: Storyboard) -> str:
+    """Resolve the active style prompt for a panel, honoring `panel.style_override` if set."""
+    if panel.style_override:
+        return storyboard.style_bible.style_presets.get(
+            panel.style_override,
+            panel.style_override,
+        )
+    return storyboard.style_bible.global_style_prompt
+
+
 def build_panel_prompt(panel: PanelSpec, storyboard: Storyboard) -> tuple[str, str]:
-    """Assemble final panel prompt from global style bible, character visual tags, and shot spec."""
+    """Assemble final panel prompt from global/override style bible, character visual tags, and shot spec."""
+    active_style = resolve_panel_style_prompt(panel, storyboard)
     parts: list[str] = [
-        storyboard.style_bible.global_style_prompt,
+        active_style,
         panel.shot_type,
         panel.prompt,
     ]

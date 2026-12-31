@@ -1,8 +1,10 @@
 # 畫風與角色定妝提示詞準則
 
-## 預設全域畫風（Seinen Manga / 青年漫畫風格）
-- `global_style_prompt`:
-  `Japanese seinen manga style, clean ink lineart, cel shading, muted atmospheric palette, consistent screen tone, cinematic lighting`
+## 預設混搭畫風（平時風格 A ＋ 搞笑名場面切換風格 C 劇畫顏藝）
+- `global_style_prompt`（風格 A：現代日系少年動畫平塗風）：
+  `Japanese shonen action-comedy anime style, clean black ink lineart, flat cel shading, vibrant grounded palette, expressive anime acting`
+- `style_presets.gekiga_gag`（風格 C：劇畫誇張熱血顏藝風，用於每話 2–4 格最關鍵的吐槽、震怒或中二覺醒反差格）：
+  `Dramatic Japanese gekiga action-comedy manga style, heavy bold ink contours, intense angular ink hatching, deep black cast shadows, serious high-contrast cinematic lighting applied to comedic expression`
 - `negative_prompt`:
   `3d render, photorealistic, blurry, lowres, deformed hands, extra fingers, watermark, signature, speech bubble, text, comic frame border`
 
@@ -15,4 +17,5 @@
 - 人物特寫：`close-up shot, dramatic rim lighting`
 - 半身中景：`medium close-up, eye level`
 - 雙人互動：`over-the-shoulder two-shot` / `medium two-shot, side angle`
-- 情緒張力：`low angle shot, dutch tilt`
+- 情緒張力／劇畫顏藝：`extreme close-up, dramatic gekiga shadow lines, dutch tilt`
+
