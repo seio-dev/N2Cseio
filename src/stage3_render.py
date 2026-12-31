@@ -156,14 +156,16 @@ class ConsistencyRenderer:
             else:
                 vram_gb = 0.0
 
-        self.low_vram_nf4 = 0.0 < vram_gb < 20.0
-        if self.low_vram_nf4:
-            # T4 (15GB VRAM, Turing sm_75): use 4-bit NF4 + float16 + CPU offload + VAE tiling
+        self.use_nf4 = 0.0 < vram_gb < direct_cuda_vram_gb
+        if self.use_nf4:
+            # L4 (22.5GB, native BF16) or <40GB GPUs: full BF16 transformer alone is ~22.2GB and OOMs by ~74MiB.
+            # Using 4-bit NF4 weights with native bfloat16 compute on >=20GB GPUs fits in ~10GB with zero NaN.
             from diffusers import BitsAndBytesConfig as DiffusersBitsAndBytesConfig
             from diffusers.quantizers import PipelineQuantizationConfig
             from transformers import BitsAndBytesConfig as TransformersBitsAndBytesConfig
 
-            compute_dtype = torch.float16
+            compute_dtype = torch.bfloat16 if vram_gb >= 20.0 else torch.float16
+            dtype_label = "bf16" if compute_dtype == torch.bfloat16 else "fp16"
             if backend == "qwen_image_edit":
                 from diffusers import QwenImageEditPipeline
 
@@ -176,7 +178,7 @@ class ConsistencyRenderer:
                         ),
                     }
                 )
-                print(f"[stage3] Low-VRAM mode ({vram_gb:.1f} GB): loading {model_id} in 4-bit NF4 (fp16)...", flush=True)
+                print(f"[stage3] NF4-quantized mode ({vram_gb:.1f} GB): loading {model_id} in 4-bit NF4 ({dtype_label})...", flush=True)
                 self.pipe = QwenImageEditPipeline.from_pretrained(
                     model_id,
                     quantization_config=quant_config,
@@ -199,7 +201,7 @@ class ConsistencyRenderer:
                         ),
                     }
                 )
-                print(f"[stage3] Low-VRAM mode ({vram_gb:.1f} GB): loading {model_id} in 4-bit NF4 (fp16)...", flush=True)
+                print(f"[stage3] NF4-quantized mode ({vram_gb:.1f} GB): loading {model_id} in 4-bit NF4 ({dtype_label})...", flush=True)
                 self.pipe = FluxKontextPipeline.from_pretrained(
                     model_id,
                     quantization_config=quant_config,
@@ -221,10 +223,7 @@ class ConsistencyRenderer:
 
                 self.pipe = FluxKontextPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
 
-            if vram_gb >= direct_cuda_vram_gb:
-                self.pipe.to("cuda")
-            else:
-                self.pipe.enable_model_cpu_offload()
+            self.pipe.to("cuda")
 
     def render_panel(
         self,
