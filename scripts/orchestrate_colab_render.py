@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""Autonomous WSL2 Colab CLI GPU Orchestrator for novel2comic Stage 3 rendering.
+
+Follows `colab-cli-gpu-orchestrator` rules:
+- Pure Python stdlib (zero third-party dependencies in WSL2 Ubuntu system Python).
+- Tiered GPU acquisition strictly: A100 -> G4 (RTX PRO 6000) -> L4 (NEVER T4).
+- Zero interactive Drive OAuth: transfers storyboard, anchors, manifest, and panels
+  directly via Jupyter Contents HTTP API (`colab upload` / `colab download` / `colab rm`).
+- Live panel streaming with pure-stdlib PNG integrity validation & atomic commits.
+- Background premium GPU upgrade poller when on L4 with 4-step zero-collision handoff.
+- Live session reuse on restart, WebSocket disconnect auto-recovery, Telegram alerts,
+  and guaranteed `colab stop` cleanup on exit/signal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import fcntl
+import json
+import os
+import queue
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+COLAB_BIN = str(Path.home() / ".local" / "bin" / "colab")
+REMOTE_JOB_ROOT = "/content/novel2comic_job"
+REMOTE_REPO_DIR = f"{REMOTE_JOB_ROOT}/repo"
+REMOTE_WS_DIR = f"{REMOTE_JOB_ROOT}/ws"
+REMOTE_SENTINEL = f"{REMOTE_JOB_ROOT}/STOP_AFTER_PANEL"
+REMOTE_TOKEN_FILE = f"{REMOTE_JOB_ROOT}/.hf_token"
+DEFAULT_REPO_URL = "https://github.com/seio-dev/N2Cseio.git"
+TELEGRAM_CFG_PATH = Path("/mnt/c/Users/Seio/.gemini/config/telegram-notifier-config.json")
+
+# Strictly NO T4: only A100 -> G4 -> L4
+TIER_MARKERS: dict[str, tuple[str, ...]] = {
+    "A100": ("A100",),
+    "G4": ("RTX PRO 6000", "Blackwell"),
+    "L4": ("L4",),
+}
+FATAL_PATTERNS = (
+    "insufficient",
+    "compute unit",
+    "invalid_grant",
+    "unauthorized",
+    "forbidden",
+    "account suspended",
+    "abuse",
+)
+CONCURRENT_PATTERNS = (
+    "toomanyassignmentserror",
+    "too many sessions",
+    "concurrent session",
+    "too many assignments",
+)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def log(msg: str) -> None:
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def verify_png_bytes(path: Path) -> bool:
+    """Pure-stdlib PNG integrity verification (magic header + IEND trailer + size)."""
+    if not path.exists():
+        return False
+    size = path.stat().st_size
+    if size < 128:
+        return False
+    with open(path, "rb") as f:
+        header = f.read(8)
+        if header != b"\x89PNG\r\n\x1a\n":
+            return False
+        f.seek(max(0, size - 32))
+        tail = f.read()
+        return b"IEND" in tail
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def read_hf_token(repo_root: Path) -> str | None:
+    """Read HF_TOKEN from env, repo .env, or HuggingFace cache (never printed)."""
+    env_tok = os.environ.get("HF_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    dotenv = repo_root / ".env"
+    if dotenv.exists():
+        for raw_line in dotenv.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "HF_TOKEN":
+                tok = v.strip().strip('"').strip("'")
+                if tok:
+                    return tok
+    for candidate in (
+        Path.home() / ".cache" / "huggingface" / "token",
+        Path("/mnt/c/Users/Seio/.cache/huggingface/token"),
+    ):
+        if candidate.exists():
+            tok = candidate.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+    return None
+
+
+def send_telegram(text: str) -> None:
+    """Best-effort Telegram status notification using existing user config if present."""
+    if not TELEGRAM_CFG_PATH.exists():
+        return
+    try:
+        cfg = json.loads(TELEGRAM_CFG_PATH.read_text(encoding="utf-8"))
+        token = cfg.get("bot_token") or cfg.get("token")
+        chat_id = cfg.get("chat_id")
+        if not token or not chat_id:
+            return
+        payload = json.dumps({"chat_id": str(chat_id), "text": text}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except Exception:
+        pass
+
+
+def run_colab(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    cmd = [COLAB_BIN, *args]
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def device_matches_tier(device_name: str, tier: str) -> bool:
+    upper = device_name.upper()
+    return any(marker.upper() in upper for marker in TIER_MARKERS.get(tier, ()))
+
+
+def is_fatal_error(text: str) -> bool:
+    low = text.lower()
+    return any(p in low for p in FATAL_PATTERNS)
+
+
+def is_concurrent_limit(text: str) -> bool:
+    low = text.lower()
+    return any(p in low for p in CONCURRENT_PATTERNS)
+
+
+class Novel2ComicOrchestrator:
+    def __init__(
+        self,
+        project: str,
+        repo_root: Path,
+        repo_url: str,
+        allow_g4: bool = True,
+        max_minutes: int = 90,
+        session_prefix: str = "n2c",
+    ) -> None:
+        self.project = project
+        self.repo_root = repo_root
+        self.repo_url = repo_url
+        self.allow_g4 = allow_g4
+        self.g4_disabled = not allow_g4
+        self.max_minutes = max_minutes
+        self.session_prefix = f"{session_prefix}-{project}"
+
+        self.project_dir = repo_root / "workspace" / "projects" / project
+        self.storyboard_path = self.project_dir / "storyboard.json"
+        self.manifest_path = self.project_dir / "manifest.json"
+        self.panels_dir = self.project_dir / "panels"
+        self.anchors_dir = self.project_dir / "anchors"
+        self.status_path = self.project_dir / "colab_render_status.json"
+        self.panels_dir.mkdir(parents=True, exist_ok=True)
+
+        self.storyboard = json.loads(self.storyboard_path.read_text(encoding="utf-8"))
+        self.all_panel_ids: list[str] = [
+            panel["panel_id"]
+            for page in sorted(self.storyboard["pages"], key=lambda p: p["page_num"])
+            for panel in page["panels"]
+        ]
+        self.hf_token = read_hf_token(repo_root)
+
+        self.active_sessions: set[str] = set()
+        self.sessions_lock = threading.Lock()
+        self.manifest_lock = threading.Lock()
+        self.handoff_lock = threading.Lock()
+
+        self.all_done_event = threading.Event()
+        self.stop_requested = threading.Event()
+        self.migrated_to: tuple[str, str] | None = None  # (session, tier)
+
+        self.dl_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+        self.dl_thread: threading.Thread | None = None
+        self.current_gpu: str = "NONE"
+        self.current_session: str | None = None
+        self.state_label: str = "initializing"
+        self.last_error: str | None = None
+
+    def register_session(self, session: str) -> None:
+        with self.sessions_lock:
+            self.active_sessions.add(session)
+
+    def stop_session(self, session: str) -> None:
+        log(f"Stopping Colab session: {session}")
+        try:
+            run_colab(["stop", "-s", session], timeout=60)
+        except Exception as exc:
+            log(f"Warning: colab stop failed for {session}: {exc}")
+        finally:
+            with self.sessions_lock:
+                self.active_sessions.discard(session)
+
+    def cleanup_all(self) -> None:
+        with self.sessions_lock:
+            sessions = list(self.active_sessions)
+        for sess in sessions:
+            self.stop_session(sess)
+
+    def load_local_manifest(self) -> dict[str, Any]:
+        with self.manifest_lock:
+            if self.manifest_path.exists():
+                return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            return {"version": 1, "project_id": self.storyboard.get("project_id"), "panels": {}}
+
+    def completed_panel_ids(self) -> set[str]:
+        manifest = self.load_local_manifest()
+        done: set[str] = set()
+        for pid, rec in manifest.get("panels", {}).items():
+            if rec.get("status") == "done":
+                png = self.panels_dir / f"{pid}.png"
+                if verify_png_bytes(png):
+                    done.add(pid)
+        return done
+
+    def remaining_panel_ids(self) -> list[str]:
+        done = self.completed_panel_ids()
+        return [pid for pid in self.all_panel_ids if pid not in done]
+
+    def write_status(self) -> None:
+        done = self.completed_panel_ids()
+        status = {
+            "project": self.project,
+            "state": self.state_label,
+            "gpu_tier": self.current_gpu,
+            "session": self.current_session,
+            "done_count": len(done),
+            "total_panels": len(self.all_panel_ids),
+            "done_panels": sorted(done),
+            "remaining_panels": [p for p in self.all_panel_ids if p not in done],
+            "last_error": self.last_error,
+            "updated_at": now_iso(),
+        }
+        atomic_write_json(self.status_path, status)
+
+    def start_downloader(self) -> None:
+        def _worker() -> None:
+            while True:
+                item = self.dl_queue.get()
+                if item is None:
+                    self.dl_queue.task_done()
+                    break
+                session, event = item
+                pid = event["panel_id"]
+                remote_path = event["remote_path"]
+                content_hash = event["hash"]
+                final_path = self.panels_dir / f"{pid}.png"
+                tmp_path = self.panels_dir / f"{pid}.tmp.png"
+                ok = False
+                for attempt in range(1, 4):
+                    try:
+                        res = run_colab(
+                            ["download", "-s", session, remote_path, str(tmp_path)],
+                            timeout=180,
+                        )
+                        if res.returncode == 0 and verify_png_bytes(tmp_path):
+                            os.replace(tmp_path, final_path)
+                            ok = True
+                            break
+                        log(f"[DL] Attempt {attempt}/3 failed for {pid}: rc={res.returncode} {res.stderr.strip()}")
+                    except Exception as exc:
+                        log(f"[DL] Attempt {attempt}/3 exception for {pid}: {exc}")
+                    time.sleep(2 * attempt)
+
+                if ok:
+                    with self.manifest_lock:
+                        manifest = (
+                            json.loads(self.manifest_path.read_text(encoding="utf-8"))
+                            if self.manifest_path.exists()
+                            else {"version": 1, "project_id": self.storyboard.get("project_id"), "panels": {}}
+                        )
+                        manifest["panels"][pid] = {
+                            "status": "done",
+                            "hash": content_hash,
+                            "file": final_path.name,
+                            "updated_at": now_iso(),
+                        }
+                        atomic_write_json(self.manifest_path, manifest)
+                    log(f"[DL] Verified & saved {pid}.png ({final_path.stat().st_size:,} bytes)")
+                    # Best-effort remote cleanup to keep VM disk lean
+                    try:
+                        run_colab(["rm", "-s", session, remote_path], timeout=30)
+                    except Exception:
+                        pass
+                    self.write_status()
+                else:
+                    log(f"[DL] ERROR: Failed to download verified PNG for {pid}")
+                    self.last_error = f"Download integrity failed for {pid}"
+                    self.write_status()
+                self.dl_queue.task_done()
+
+        self.dl_thread = threading.Thread(target=_worker, name="panel-downloader", daemon=True)
+        self.dl_thread.start()
+
+    def probe_session(self, session: str) -> tuple[str | None, bool]:
+        """Verify live session GPU tier (A100/G4/L4) and whether job dirs exist."""
+        code = (
+            "import os, torch; "
+            "avail = torch.cuda.is_available(); "
+            "name = torch.cuda.get_device_name(0) if avail else 'NONE'; "
+            "vram = torch.cuda.get_device_properties(0).total_memory / (1024**3) if avail else 0; "
+            f"os.makedirs('{REMOTE_WS_DIR}/projects/{self.project}/anchors', exist_ok=True); "
+            f"os.makedirs('{REMOTE_WS_DIR}/projects/{self.project}/panels', exist_ok=True); "
+            f"os.makedirs('{REMOTE_WS_DIR}/projects/{self.project}/pages', exist_ok=True); "
+            f"unpacked = os.path.exists('{REMOTE_REPO_DIR}/src/stage3_render.py'); "
+            "print(f'PROBE_OK|{name}|{vram:.1f}|{unpacked}')"
+        )
+        try:
+            res = run_colab(["exec", "-s", session, "--timeout", "90", code], timeout=120)
+        except Exception as exc:
+            log(f"[PROBE] {session} failed: {exc}")
+            return None, False
+        if res.returncode != 0:
+            log(f"[PROBE] {session} rc={res.returncode}: {res.stderr.strip()[:200]}")
+            return None, False
+        m = re.search(r"PROBE_OK\|([^|\n]+)\|([0-9.]+)\|(True|False)", res.stdout)
+        if not m:
+            log(f"[PROBE] Unexpected output on {session}: {res.stdout.strip()[:200]}")
+            return None, False
+        dev_name, vram_str, unpacked_str = m.group(1), m.group(2), m.group(3)
+        for tier in ("A100", "G4", "L4"):
+            if device_matches_tier(dev_name, tier):
+                log(f"[PROBE] {session} verified: {tier} ({dev_name}, {vram_str} GB VRAM, repo={unpacked_str})")
+                return tier, unpacked_str == "True"
+        log(f"[PROBE] Rejecting unsupported GPU on {session}: {dev_name}")
+        return None, False
+
+    def try_acquire_tier(self, tier: str) -> str | None:
+        """Attempt to acquire a single GPU tier (never T4) and verify actual hardware."""
+        if tier == "G4" and self.g4_disabled:
+            return None
+        sess = f"{self.session_prefix}-{tier.lower()}-{int(time.time())}"
+        log(f"[ACQUIRE] Requesting {tier} session '{sess}' (timeout=360s)...")
+        try:
+            res = run_colab(["new", "--gpu", tier, "-s", sess], timeout=420)
+        except subprocess.TimeoutExpired:
+            log(f"[ACQUIRE] {tier} timed out.")
+            return None
+
+        combined = f"{res.stdout}\n{res.stderr}"
+        if res.returncode != 0:
+            if is_fatal_error(combined):
+                if tier == "G4":
+                    log(f"[ACQUIRE] G4 entitlement/fatal error; disabling G4 tier for this run: {combined.strip()[:200]}")
+                    self.g4_disabled = True
+                    return None
+                raise RuntimeError(f"Fatal Colab account error on {tier}: {combined.strip()[:300]}")
+            if is_concurrent_limit(combined):
+                log(f"[ACQUIRE] Concurrent session limit on {tier}: {combined.strip()[:160]}")
+                return "CONCURRENT_LIMIT"
+            log(f"[ACQUIRE] {tier} unavailable: {combined.strip()[:180]}")
+            return None
+
+        self.register_session(sess)
+        verified_tier, _ = self.probe_session(sess)
+        if verified_tier != tier:
+            log(f"[ACQUIRE] Hardware mismatch (wanted {tier}, got {verified_tier}); stopping {sess}")
+            self.stop_session(sess)
+            return None
+        return sess
+
+    def find_reusable_session(self) -> tuple[str, str] | None:
+        """Inspect `colab sessions` for matching healthy sessions (preferring A100 > G4 > L4)."""
+        try:
+            res = run_colab(["sessions"], timeout=30)
+        except Exception:
+            return None
+        if res.returncode != 0:
+            return None
+        candidates = sorted(set(re.findall(rf"\b({re.escape(self.session_prefix)}-[a-z0-9-]+)\b", res.stdout)))
+        if not candidates:
+            return None
+
+        healthy: list[tuple[int, str, str]] = []
+        tier_rank = {"A100": 0, "G4": 1, "L4": 2}
+        for sess in candidates:
+            tier, _ = self.probe_session(sess)
+            if tier:
+                self.register_session(sess)
+                healthy.append((tier_rank[tier], sess, tier))
+            else:
+                self.stop_session(sess)
+        if not healthy:
+            return None
+        healthy.sort()
+        _, best_sess, best_tier = healthy[0]
+        for _, surplus, _ in healthy[1:]:
+            self.stop_session(surplus)
+        # Terminate any orphaned remote stage3_render process
+        run_colab(["exec", "-s", best_sess, "--timeout", "30", "import os; os.system('pkill -f stage3_render || true')"], timeout=45)
+        log(f"[REUSE] Resuming healthy existing {best_tier} session: {best_sess}")
+        return best_sess, best_tier
+
+    def acquire_gpu(self) -> tuple[str, str]:
+        reused = self.find_reusable_session()
+        if reused:
+            return reused
+
+        round_num = 0
+        while not self.stop_requested.is_set():
+            round_num += 1
+            tiers = ["A100", "L4"] if self.g4_disabled else ["A100", "G4", "L4"]
+            log(f"[ACQUIRE] Round {round_num} (order: {' -> '.join(tiers)}, T4 excluded)...")
+            for tier in tiers:
+                sess = self.try_acquire_tier(tier)
+                if sess and sess != "CONCURRENT_LIMIT":
+                    return sess, tier
+                time.sleep(5)
+            backoff = 45 + random.randint(-15, 15)
+            log(f"[ACQUIRE] No A100/G4/L4 available in round {round_num}; sleeping {backoff}s...")
+            time.sleep(backoff)
+        raise RuntimeError("Stop requested before GPU acquired.")
+
+    def prepare_session(self, session: str) -> None:
+        """Upload inputs + sync repo + install Colab deps (without pinning old torch for G4)."""
+        remote_proj = f"{REMOTE_WS_DIR}/projects/{self.project}"
+        log(f"[SETUP] Syncing repo & installing dependencies on {session}...")
+        setup_code = f"""
+import os, subprocess, sys
+os.makedirs({remote_proj!r} + '/anchors', exist_ok=True)
+os.makedirs({remote_proj!r} + '/panels', exist_ok=True)
+os.makedirs({remote_proj!r} + '/pages', exist_ok=True)
+repo = {REMOTE_REPO_DIR!r}
+if os.path.exists(os.path.join(repo, '.git')):
+    subprocess.run(['git', '-C', repo, 'pull', '--ff-only'], check=True)
+else:
+    subprocess.run(['git', 'clone', '--depth', '1', {self.repo_url!r}, repo], check=True)
+subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', os.path.join(repo, 'requirements-colab.txt')], check=True)
+print('SETUP_DONE', flush=True)
+"""
+        res = run_colab(["exec", "-s", session, "--timeout", "300", setup_code], timeout=360)
+        if res.returncode != 0 or "SETUP_DONE" not in res.stdout:
+            raise RuntimeError(f"Setup failed on {session}: {res.stdout[-400:]}\n{res.stderr[-400:]}")
+
+        # Upload storyboard.json, current manifest.json (if present), and all required anchor images
+        uploads: list[tuple[Path, str]] = [
+            (self.storyboard_path, f"{remote_proj}/storyboard.json"),
+        ]
+        if self.manifest_path.exists():
+            uploads.append((self.manifest_path, f"{remote_proj}/manifest.json"))
+
+        anchor_rels: set[str] = set()
+        for char in self.storyboard.get("characters", {}).values():
+            anchor_rels.add(char["anchor_image"])
+            for rel in char.get("anchor_overrides", {}).values():
+                anchor_rels.add(rel)
+        for rel in sorted(anchor_rels):
+            local_img = self.project_dir / rel
+            if not local_img.exists():
+                raise FileNotFoundError(f"Missing local anchor image: {local_img}")
+            uploads.append((local_img, f"{remote_proj}/{rel}"))
+
+        for local_src, remote_dst in uploads:
+            up = run_colab(["upload", "-s", session, str(local_src), remote_dst], timeout=120)
+            if up.returncode != 0:
+                raise RuntimeError(f"Upload failed {local_src.name} -> {remote_dst}: {up.stderr.strip()}")
+
+        # Upload HF_TOKEN securely via temp file (never echoed to stdout)
+        if self.hf_token:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+                tf.write(self.hf_token)
+                tmp_tok = Path(tf.name)
+            try:
+                up = run_colab(["upload", "-s", session, str(tmp_tok), REMOTE_TOKEN_FILE], timeout=60)
+                if up.returncode != 0:
+                    raise RuntimeError(f"Failed uploading HF token file to {session}")
+            finally:
+                tmp_tok.unlink(missing_ok=True)
+        log(f"[SETUP] Ready on {session} ({len(uploads)} files uploaded, hf_token={'set' if self.hf_token else 'unset'}).")
+
+    def upload_manifest(self, session: str) -> None:
+        if not self.manifest_path.exists():
+            return
+        remote_manifest = f"{REMOTE_WS_DIR}/projects/{self.project}/manifest.json"
+        with self.manifest_lock:
+            run_colab(["upload", "-s", session, str(self.manifest_path), remote_manifest], timeout=60)
+
+    def signal_graceful_stop(self, session: str) -> None:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+            tf.write("stop\n")
+            tmp_path = Path(tf.name)
+        try:
+            run_colab(["upload", "-s", session, str(tmp_path), REMOTE_SENTINEL], timeout=60)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def launch_remote_worker(self, session: str, order: str) -> subprocess.Popen[str]:
+        remote_code = f"""
+import os, subprocess, sys
+tok_file = {REMOTE_TOKEN_FILE!r}
+env = os.environ.copy()
+if os.path.exists(tok_file):
+    env['HF_TOKEN'] = open(tok_file, encoding='utf-8').read().strip()
+env['PYTHONUNBUFFERED'] = '1'
+cmd = [
+    sys.executable, '-u', '-m', 'src.stage3_render',
+    '--project', {self.project!r},
+    '--workspace', {REMOTE_WS_DIR!r},
+    '--max-minutes', {str(self.max_minutes)!r},
+    '--order', {order!r},
+    '--stop-sentinel', {REMOTE_SENTINEL!r},
+    '--emit-events',
+]
+proc = subprocess.run(cmd, cwd={REMOTE_REPO_DIR!r}, env=env)
+if os.path.exists(tok_file):
+    try:
+        os.remove(tok_file)
+    except OSError:
+        pass
+sys.exit(proc.returncode)
+"""
+        return subprocess.Popen(
+            [COLAB_BIN, "exec", "-s", session, "--timeout", "0", remote_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+
+    def start_l4_upgrade_poller(
+        self,
+        l4_session: str,
+        stop_poller: threading.Event,
+    ) -> threading.Thread:
+        def _poller() -> None:
+            if stop_poller.wait(30):
+                return
+            attempt = 0
+            while not stop_poller.is_set() and not self.all_done_event.is_set():
+                attempt += 1
+                tiers = ["A100"] if self.g4_disabled else ["A100", "G4"]
+                log(f"[BG-PREMIUM] Attempt #{attempt} polling {' -> '.join(tiers)}...")
+                hit_concurrent = False
+                for tier in tiers:
+                    if stop_poller.is_set() or self.all_done_event.is_set():
+                        return
+                    new_sess = self.try_acquire_tier(tier)
+                    if new_sess == "CONCURRENT_LIMIT":
+                        hit_concurrent = True
+                        continue
+                    if not new_sess:
+                        time.sleep(5)
+                        continue
+
+                    if self.all_done_event.is_set() or not self.remaining_panel_ids():
+                        log(f"[BG-PREMIUM] Work already done; releasing newly acquired {tier} ({new_sess})")
+                        self.stop_session(new_sess)
+                        return
+
+                    with self.handoff_lock:
+                        if self.migrated_to is not None or self.all_done_event.is_set():
+                            self.stop_session(new_sess)
+                            return
+                        log(f"[HANDOFF] Acquired {tier} ({new_sess})! Initiating 4-step live migration from L4 ({l4_session})...")
+                        send_telegram(f"novel2comic ({self.project}): Upgrading L4 -> {tier} ({new_sess})")
+                        # Step 1: Signal L4 graceful stop
+                        self.signal_graceful_stop(l4_session)
+                        # Step 2: Prepare A100/G4 in parallel while L4 finishes its in-flight panel
+                        try:
+                            self.prepare_session(new_sess)
+                            self.migrated_to = (new_sess, tier)
+                            return
+                        except Exception as exc:
+                            log(f"[HANDOFF] Failed preparing {tier} ({new_sess}): {exc}")
+                            self.stop_session(new_sess)
+                            return
+
+                wait_s = random.randint(300, 480) if hit_concurrent else (120 + random.randint(-25, 25))
+                if stop_poller.wait(wait_s):
+                    return
+
+        t = threading.Thread(target=_poller, name="bg-premium-poller", daemon=True)
+        t.start()
+        return t
+
+    def stream_worker(self, session: str, order: str) -> int:
+        proc = self.launch_remote_worker(session, order=order)
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            if line.startswith("@@PANEL_DONE@@ "):
+                payload = json.loads(line[len("@@PANEL_DONE@@ ") :])
+                self.dl_queue.put((session, payload))
+            elif line:
+                log(f"[VM:{session}] {line}")
+        return proc.wait()
+
+    def run(self) -> None:
+        self.start_downloader()
+        self.state_label = "starting"
+        self.write_status()
+        send_telegram(
+            f"novel2comic ({self.project}): Starting Colab CLI Stage 3 "
+            f"({len(self.remaining_panel_ids())}/{len(self.all_panel_ids)} panels remaining, A100->G4->L4, no T4)"
+        )
+
+        try:
+            next_session: tuple[str, str] | None = None
+            next_order = "forward"
+
+            while not self.stop_requested.is_set():
+                rem = self.remaining_panel_ids()
+                if not rem:
+                    log("All panels are already verified locally!")
+                    break
+
+                if next_session is not None:
+                    session, tier = next_session
+                    next_session = None
+                    # Step 4 of handoff: push final manifest containing L4's final panel
+                    self.upload_manifest(session)
+                else:
+                    self.state_label = "acquiring_gpu"
+                    self.write_status()
+                    session, tier = self.acquire_gpu()
+                    self.prepare_session(session)
+                    next_order = "forward"
+
+                self.current_session = session
+                self.current_gpu = tier
+                self.state_label = f"rendering_{tier.lower()}"
+                self.write_status()
+                log(f"[RUN] Rendering on {tier} ({session}) order={next_order}, remaining={len(rem)}")
+                send_telegram(f"novel2comic ({self.project}): Acquired {tier} ({session}), rendering {len(rem)} panels")
+
+                stop_poller = threading.Event()
+                poller_thread: threading.Thread | None = None
+                if tier == "L4":
+                    poller_thread = self.start_l4_upgrade_poller(session, stop_poller)
+
+                rc = self.stream_worker(session, order=next_order)
+                stop_poller.set()
+                self.dl_queue.join()
+
+                # Check if live handoff to A100/G4 happened
+                with self.handoff_lock:
+                    target = self.migrated_to
+                    self.migrated_to = None
+
+                if target is not None:
+                    # Step 3: drain complete -> immediately stop L4
+                    self.stop_session(session)
+                    next_session = target
+                    next_order = "reverse"
+                    continue
+
+                if not self.remaining_panel_ids():
+                    self.all_done_event.set()
+                    self.stop_session(session)
+                    break
+
+                # Disconnect or partial failure -> stop session and re-enter acquisition loop
+                log(f"[RECOVER] Session {session} ended (rc={rc}) with {len(self.remaining_panel_ids())} panels left; recovering...")
+                self.stop_session(session)
+                if poller_thread is not None:
+                    poller_thread.join(timeout=5)
+                time.sleep(15)
+
+            self.all_done_event.set()
+            self.state_label = "done" if not self.remaining_panel_ids() else "incomplete"
+            self.current_session = None
+            self.current_gpu = "NONE"
+            self.write_status()
+            done_n = len(self.completed_panel_ids())
+            total_n = len(self.all_panel_ids)
+            log(f"[COMPLETE] Verified panels: {done_n}/{total_n}")
+            send_telegram(f"novel2comic ({self.project}): Finished Stage 3 ({done_n}/{total_n} panels verified)")
+
+        except Exception as exc:
+            self.state_label = "error"
+            self.last_error = str(exc)
+            self.write_status()
+            log(f"[FATAL] {exc}")
+            send_telegram(f"novel2comic ({self.project}) FATAL: {str(exc)[:250]}")
+            raise
+        finally:
+            self.all_done_event.set()
+            self.dl_queue.put(None)
+            if self.dl_thread is not None:
+                self.dl_thread.join(timeout=30)
+            self.cleanup_all()
+            self.current_session = None
+            self.current_gpu = "NONE"
+            self.write_status()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="WSL2 Colab CLI GPU Orchestrator for novel2comic")
+    parser.add_argument("--project", required=True, help="Project folder name, e.g. leeway_ep01")
+    parser.add_argument(
+        "--repo-root",
+        default="/mnt/f/202611_antigravity_Test/novel2comic",
+        help="WSL path to local novel2comic repo",
+    )
+    parser.add_argument("--repo-url", default=DEFAULT_REPO_URL, help="Git remote URL for Colab clone/pull")
+    parser.add_argument("--no-g4", action="store_true", help="Disable G4 RTX PRO 6000 tier")
+    parser.add_argument("--max-minutes", type=int, default=90, help="Per-session safety timeout in minutes")
+    args = parser.parse_args()
+
+    repo_root = Path(args.repo_root)
+    lock_path = repo_root / "workspace" / "projects" / args.project / ".colab_orchestrator.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"Another orchestrator instance is already running for {args.project}. Exiting.", file=sys.stderr)
+        sys.exit(1)
+    lock_file.write(f"{os.getpid()}\n")
+    lock_file.flush()
+
+    orch = Novel2ComicOrchestrator(
+        project=args.project,
+        repo_root=repo_root,
+        repo_url=args.repo_url,
+        allow_g4=not args.no_g4,
+        max_minutes=args.max_minutes,
+    )
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        log(f"Received signal {signum}; cleaning up active Colab sessions...")
+        orch.stop_requested.set()
+        orch.cleanup_all()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    atexit.register(orch.cleanup_all)
+
+    orch.run()
+
+
+if __name__ == "__main__":
+    main()

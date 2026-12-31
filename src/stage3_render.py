@@ -16,11 +16,12 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -50,6 +51,7 @@ class RenderStats:
     skipped: int = 0
     failed: int = 0
     timed_out: bool = False
+    graceful_stopped: bool = False
 
 
 class MockPanelRenderer:
@@ -179,18 +181,29 @@ class ConsistencyRenderer:
         panel_meta: dict[str, Any] | None = None,
     ) -> Image.Image:
         generator = self.torch.Generator(device="cpu").manual_seed(seed)
-        kwargs: dict[str, Any] = {
-            "prompt": prompt,
-            "width": width,
-            "height": height,
-            "guidance_scale": self.guidance_scale,
-            "num_inference_steps": self.num_inference_steps,
-            "generator": generator,
-        }
-        if ref_image is not None:
-            kwargs["image"] = ref_image
         if self.backend == "qwen_image_edit":
-            kwargs["negative_prompt"] = negative_prompt
+            edit_img = ref_image if ref_image is not None else Image.new("RGB", (width, height), (255, 255, 255))
+            kwargs: dict[str, Any] = {
+                "image": edit_img,
+                "prompt": prompt,
+                "negative_prompt": negative_prompt or " ",
+                "width": width,
+                "height": height,
+                "true_cfg_scale": max(3.5, self.guidance_scale),
+                "num_inference_steps": self.num_inference_steps,
+                "generator": generator,
+            }
+        else:
+            kwargs = {
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "guidance_scale": self.guidance_scale if ref_image is not None else max(3.5, self.guidance_scale),
+                "num_inference_steps": self.num_inference_steps,
+                "generator": generator,
+            }
+            if ref_image is not None:
+                kwargs["image"] = ref_image
 
         with self.torch.inference_mode():
             out = self.pipe(**kwargs).images[0]
@@ -247,6 +260,22 @@ def _resolve_reference_inputs(
     return anchor_paths, stitched
 
 
+def _reload_checkpoint_safe(
+    manifest_path: Path,
+    project_id: str,
+    retries: int = 5,
+) -> CheckpointManager:
+    """Reload manifest with brief retry in case an orchestrator is uploading concurrently."""
+    for attempt in range(retries):
+        try:
+            return CheckpointManager(manifest_path, project_id=project_id)
+        except (json.JSONDecodeError, OSError):
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.25)
+    return CheckpointManager(manifest_path, project_id=project_id)
+
+
 def run_stage3(
     project: str,
     workspace: str | Path | None = None,
@@ -257,6 +286,9 @@ def run_stage3(
     max_minutes: float | None = None,
     allow_unlocked: bool = False,
     renderer_override: PanelRenderer | None = None,
+    order: Literal["forward", "reverse"] = "forward",
+    stop_sentinel: str | Path | None = None,
+    emit_events: bool = False,
 ) -> RenderStats:
     """Run Stage 3 panel rendering with idempotent checkpointing and runtime safety limit."""
     cfg = load_config(config_path)
@@ -286,7 +318,7 @@ def run_stage3(
                 "(`python -m src.stage2_anchors --project <id> --lock-all`) or pass --allow-unlocked."
             )
 
-    checkpoint = CheckpointManager(paths.manifest_path, project_id=storyboard.project_id)
+    checkpoint = _reload_checkpoint_safe(paths.manifest_path, project_id=storyboard.project_id)
     target_ids: set[str] | None = None
     if panels_filter:
         target_ids = set(panels_filter)
@@ -294,24 +326,39 @@ def run_stage3(
         target_ids = set(checkpoint.failed_panel_ids())
 
     budget_minutes = max_minutes if max_minutes is not None else float(cfg.renderer.max_runtime_minutes)
+    sentinel_path = Path(stop_sentinel) if stop_sentinel else None
     start_time = time.monotonic()
     stats = RenderStats()
 
     # Lazy-init renderer only when at least one panel actually requires rendering
     renderer: PanelRenderer | None = renderer_override
 
-    for _, panel in storyboard.iter_panels():
+    ordered_panels = list(storyboard.iter_panels())
+    if order == "reverse":
+        ordered_panels.reverse()
+
+    for _, panel in ordered_panels:
         if target_ids is not None and panel.panel_id not in target_ids:
             continue
+
+        if sentinel_path is not None and sentinel_path.exists():
+            print(f"[stage3] GRACEFUL_STOP sentinel detected before {panel.panel_id}.", flush=True)
+            stats.graceful_stopped = True
+            break
 
         elapsed_min = (time.monotonic() - start_time) / 60.0
         if budget_minutes > 0 and elapsed_min >= budget_minutes:
             print(
                 f"[stage3] Runtime budget reached ({elapsed_min:.1f} >= {budget_minutes:.1f} min). "
-                "Stopping gracefully so progress is preserved."
+                "Stopping gracefully so progress is preserved.",
+                flush=True,
             )
             stats.timed_out = True
             break
+
+        # Re-read manifest so concurrent orchestrator handoff updates are respected
+        if paths.manifest_path.exists():
+            checkpoint = _reload_checkpoint_safe(paths.manifest_path, project_id=storyboard.project_id)
 
         output_path = paths.panels_dir / f"{panel.panel_id}.png"
         width, height = storyboard.get_panel_size(panel)
@@ -334,8 +381,17 @@ def run_stage3(
             }
             content_hash = compute_panel_hash(hash_payload, anchor_paths)
 
-            if checkpoint.should_skip(panel.panel_id, content_hash, output_path):
-                print(f"[stage3] SKIP {panel.panel_id} (unchanged hash={content_hash})")
+            # In distributed Colab CLI mode, local orchestrator may mark a panel done in manifest
+            # even when the remote VM doesn't have the previously downloaded PNG locally.
+            rec = checkpoint.state["panels"].get(panel.panel_id)
+            remote_skip = (
+                emit_events
+                and rec is not None
+                and rec.get("status") == "done"
+                and rec.get("hash") == content_hash
+            )
+            if remote_skip or checkpoint.should_skip(panel.panel_id, content_hash, output_path):
+                print(f"[stage3] SKIP {panel.panel_id} (unchanged hash={content_hash})", flush=True)
                 stats.skipped += 1
                 continue
 
@@ -353,7 +409,8 @@ def run_stage3(
 
             print(
                 f"[stage3] RENDER {panel.panel_id} ({panel.mode}, {width}x{height}, "
-                f"seed={panel.seed}, hash={content_hash})..."
+                f"seed={panel.seed}, hash={content_hash})...",
+                flush=True,
             )
             image = renderer.render_panel(
                 prompt=pos_prompt,
@@ -372,17 +429,33 @@ def run_stage3(
             atomic_save_image(output_path, image)
             checkpoint.mark_done(panel.panel_id, content_hash, output_path)
             stats.rendered += 1
-            print(f"[stage3] DONE {panel.panel_id} -> {output_path.name}")
+            print(f"[stage3] DONE {panel.panel_id} -> {output_path.name}", flush=True)
+
+            if emit_events:
+                event = {
+                    "panel_id": panel.panel_id,
+                    "hash": content_hash,
+                    "remote_path": str(output_path),
+                    "file": output_path.name,
+                }
+                print(f"@@PANEL_DONE@@ {json.dumps(event, ensure_ascii=False)}", flush=True)
+
+            if sentinel_path is not None and sentinel_path.exists():
+                print(f"[stage3] GRACEFUL_STOP sentinel detected after {panel.panel_id}.", flush=True)
+                stats.graceful_stopped = True
+                break
 
         except Exception as exc:
-            print(f"[stage3] FAILED {panel.panel_id}: {exc}")
+            print(f"[stage3] FAILED {panel.panel_id}: {exc}", flush=True)
             checkpoint.mark_failed(panel.panel_id, str(exc))
             stats.failed += 1
             gc.collect()
 
     print(
         f"[stage3] Summary: rendered={stats.rendered}, skipped={stats.skipped}, "
-        f"failed={stats.failed}, timed_out={stats.timed_out}"
+        f"failed={stats.failed}, timed_out={stats.timed_out}, "
+        f"graceful_stopped={stats.graceful_stopped}",
+        flush=True,
     )
     return stats
 
@@ -401,6 +474,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Allow rendering even if some characters still have locked=false",
     )
+    parser.add_argument(
+        "--order",
+        choices=("forward", "reverse"),
+        default="forward",
+        help="Panel iteration order (used for zero-collision L4->A100/G4 handoff)",
+    )
+    parser.add_argument(
+        "--stop-sentinel",
+        default=None,
+        help="File path that signals graceful exit after the current panel finishes",
+    )
+    parser.add_argument(
+        "--emit-events",
+        action="store_true",
+        help="Emit structured @@PANEL_DONE@@ JSON lines for live Colab CLI streaming",
+    )
     return parser.parse_args(argv)
 
 
@@ -415,6 +504,9 @@ def main(argv: list[str] | None = None) -> None:
         retry_failed=args.retry_failed,
         max_minutes=args.max_minutes,
         allow_unlocked=args.allow_unlocked,
+        order=args.order,
+        stop_sentinel=args.stop_sentinel,
+        emit_events=args.emit_events,
     )
 
 

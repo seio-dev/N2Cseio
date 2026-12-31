@@ -254,3 +254,43 @@ def test_per_panel_style_override_and_anchor_override(tmp_path: Path) -> None:
     assert stats_after.rendered == 1
     assert stats_after.skipped == 2
 
+
+def test_stage3_reverse_order_sentinel_and_events(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    workspace = tmp_path / "ws"
+    run_stage1(project="ch01", workspace=workspace, mock=True)
+    run_stage2(project="ch01", workspace=workspace, mock=True, lock_all=True)
+
+    sentinel = tmp_path / "STOP_AFTER_PANEL"
+
+    class SentinelTriggerRenderer(MockPanelRenderer):
+        def render_panel(
+            self,
+            prompt: str,
+            negative_prompt: str,
+            ref_image: Image.Image | None,
+            width: int,
+            height: int,
+            seed: int,
+            panel_meta: dict[str, Any] | None = None,
+        ) -> Image.Image:
+            sentinel.write_text("stop\n", encoding="utf-8")
+            return super().render_panel(
+                prompt, negative_prompt, ref_image, width, height, seed, panel_meta
+            )
+
+    stats = run_stage3(
+        project="ch01",
+        workspace=workspace,
+        mock=True,
+        order="reverse",
+        stop_sentinel=sentinel,
+        emit_events=True,
+        renderer_override=SentinelTriggerRenderer(),
+    )
+    out = capsys.readouterr().out
+    assert stats.rendered == 1
+    assert stats.graceful_stopped is True
+    assert "@@PANEL_DONE@@" in out
+    assert '"panel_id": "p001_03"' in out
+
+
