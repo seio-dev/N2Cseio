@@ -179,6 +179,25 @@ def run_colab(
     )
 
 
+def run_colab_exec(
+    session: str,
+    code: str,
+    exec_timeout: int = 90,
+    proc_timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    """Execute Python code in a Colab session via `--file` (compatible with colab-cli 0.8.1+)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+        tf.write(code)
+        tmp_path = Path(tf.name)
+    try:
+        return run_colab(
+            ["exec", "-s", session, "--timeout", str(exec_timeout), "--file", str(tmp_path)],
+            timeout=proc_timeout,
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def clean_colab_output(text: str) -> str:
     """Strip [colab] update banner lines so real error tails stay visible in logs."""
     lines = [
@@ -393,7 +412,7 @@ class Novel2ComicOrchestrator:
             "print(f'PROBE_OK|{name}|{vram:.1f}|{unpacked}')"
         )
         try:
-            res = run_colab(["exec", "-s", session, "--timeout", "90", code], timeout=120)
+            res = run_colab_exec(session, code, exec_timeout=90, proc_timeout=120)
         except Exception as exc:
             log(f"[PROBE] {session} failed: {exc}")
             return None, False
@@ -542,7 +561,12 @@ class Novel2ComicOrchestrator:
         for _, surplus, _ in healthy[1:]:
             self.stop_session(surplus)
         # Terminate any orphaned remote stage3_render process
-        run_colab(["exec", "-s", best_sess, "--timeout", "30", "import os; os.system('pkill -f stage3_render || true')"], timeout=45)
+        run_colab_exec(
+            best_sess,
+            "import os; os.system('pkill -f stage3_render || true')\n",
+            exec_timeout=30,
+            proc_timeout=45,
+        )
         log(f"[REUSE] Resuming healthy existing {best_tier} session: {best_sess}")
         return best_sess, best_tier
 
@@ -598,7 +622,7 @@ else:
 subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', os.path.join(repo, 'requirements-colab.txt')], check=True)
 print('SETUP_DONE', flush=True)
 """
-        res = run_colab(["exec", "-s", session, "--timeout", "300", setup_code], timeout=360)
+        res = run_colab_exec(session, setup_code, exec_timeout=300, proc_timeout=360)
         if res.returncode != 0 or "SETUP_DONE" not in res.stdout:
             raise RuntimeError(f"Setup failed on {session}: {res.stdout[-400:]}\n{res.stderr[-400:]}")
 
@@ -654,7 +678,7 @@ print('SETUP_DONE', flush=True)
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def launch_remote_worker(self, session: str, order: str) -> subprocess.Popen[str]:
+    def launch_remote_worker(self, session: str, order: str) -> tuple[subprocess.Popen[str], Path]:
         remote_code = f"""
 import os, subprocess, sys
 tok_file = {REMOTE_TOKEN_FILE!r}
@@ -679,13 +703,17 @@ if os.path.exists(tok_file):
         pass
 sys.exit(proc.returncode)
 """
-        return subprocess.Popen(
-            [COLAB_BIN, "exec", "-s", session, "--timeout", "0", remote_code],
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+            tf.write(remote_code)
+            tmp_script = Path(tf.name)
+        proc = subprocess.Popen(
+            [COLAB_BIN, "exec", "-s", session, "--timeout", "0", "--file", str(tmp_script)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
         )
+        return proc, tmp_script
 
     def start_upgrade_poller(
         self,
@@ -749,16 +777,19 @@ sys.exit(proc.returncode)
         return t
 
     def stream_worker(self, session: str, order: str) -> int:
-        proc = self.launch_remote_worker(session, order=order)
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n")
-            if line.startswith("@@PANEL_DONE@@ "):
-                payload = json.loads(line[len("@@PANEL_DONE@@ ") :])
-                self.dl_queue.put((session, payload))
-            elif line:
-                log(f"[VM:{session}] {line}")
-        return proc.wait()
+        proc, tmp_script = self.launch_remote_worker(session, order=order)
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if line.startswith("@@PANEL_DONE@@ "):
+                    payload = json.loads(line[len("@@PANEL_DONE@@ ") :])
+                    self.dl_queue.put((session, payload))
+                elif line:
+                    log(f"[VM:{session}] {line}")
+            return proc.wait()
+        finally:
+            tmp_script.unlink(missing_ok=True)
 
     def run(self) -> None:
         self.start_downloader()
