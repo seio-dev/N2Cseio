@@ -5,7 +5,7 @@ workspace:
   # 本機預設工作區目錄（相對於專案根目錄）
   local_root: "workspace"
   # Colab 掛載 Google Drive 後的工作區目錄
-  colab_root: "/content/drive/MyDrive/novel2comic_workspace"
+  colab_root: "/content/drive/MyDrive/8_novel2comic_workspace"
   # Hugging Face 權重快取子目錄（位於 workspace 根目錄下）
   hf_cache_subdir: "hf_cache"
   # 專案章節子目錄（位於 workspace 根目錄下）
