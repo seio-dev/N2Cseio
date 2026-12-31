@@ -61,6 +61,8 @@ FATAL_PATTERNS = (
 CONCURRENT_PATTERNS = (
     "toomanyassignmentserror",
     "412 precondition",
+    "precondition failed",
+    "too many active sessions",
     "too many sessions",
     "concurrent session",
 )
@@ -448,7 +450,12 @@ class Novel2ComicOrchestrator:
             for raw_line in proc.stdout:
                 output_lines.append(raw_line)
                 low = raw_line.lower()
-                if "toomanyassignmentserror" in low or "412" in low:
+                if (
+                    "toomanyassignmentserror" in low
+                    or "precondition failed" in low
+                    or "too many active sessions" in low
+                    or "412" in low
+                ):
                     early_abort = "CONCURRENT_LIMIT"
                     proc.terminate()
                     break
