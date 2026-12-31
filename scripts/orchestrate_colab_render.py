@@ -56,6 +56,7 @@ FATAL_PATTERNS = (
     "forbidden",
     "account suspended",
     "abuse",
+    "enter the authorization code",
 )
 CONCURRENT_PATTERNS = (
     "toomanyassignmentserror",
