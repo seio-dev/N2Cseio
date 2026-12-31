@@ -59,9 +59,15 @@ FATAL_PATTERNS = (
 )
 CONCURRENT_PATTERNS = (
     "toomanyassignmentserror",
+    "412 precondition",
     "too many sessions",
     "concurrent session",
-    "too many assignments",
+)
+TRANSIENT_503_PATTERNS = (
+    "503 service unavailable",
+    "service unavailable",
+    "502 bad gateway",
+    "504 gateway timeout",
 )
 
 
@@ -150,14 +156,34 @@ def send_telegram(text: str) -> None:
         pass
 
 
-def run_colab(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def run_colab(
+    args: list[str],
+    timeout: int = 120,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = [COLAB_BIN, *args]
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
+
+
+def clean_colab_output(text: str) -> str:
+    """Strip [colab] update banner lines so real error tails stay visible in logs."""
+    lines = [
+        ln
+        for ln in text.splitlines()
+        if not ln.startswith("[colab] A new version")
+        and not ln.startswith("[colab] Run 'colab update'")
+        and not ln.startswith("[colab] To silence this check")
+    ]
+    return "\n".join(lines).strip()
 
 
 def device_matches_tier(device_name: str, tier: str) -> bool:
@@ -172,6 +198,12 @@ def is_fatal_error(text: str) -> bool:
 
 def is_concurrent_limit(text: str) -> bool:
     low = text.lower()
+    if (
+        any(p in low for p in TRANSIENT_503_PATTERNS)
+        and "toomanyassignmentserror" not in low
+        and "412" not in low
+    ):
+        return False
     return any(p in low for p in CONCURRENT_PATTERNS)
 
 
@@ -373,30 +405,85 @@ class Novel2ComicOrchestrator:
         log(f"[PROBE] Rejecting unsupported GPU on {session}: {dev_name}")
         return None, False
 
-    def try_acquire_tier(self, tier: str) -> str | None:
-        """Attempt to acquire a single GPU tier (never T4) and verify actual hardware."""
+    def check_active_assignments(self) -> int | None:
+        """Fast 1-2s check of Colab account active assignments via `colab usage`."""
+        try:
+            res = run_colab(["usage"], timeout=20)
+            if res.returncode != 0:
+                return None
+            m = re.search(r"Active assignments:\s*(\d+)", res.stdout)
+            return int(m.group(1)) if m else None
+        except Exception:
+            return None
+
+    def try_acquire_tier(self, tier: str, assign_retries: int = 0) -> str | None:
+        """Attempt to acquire a single GPU tier (never T4) with fast-fail streaming.
+
+        Sets official `COLAB_CLI_ASSIGN_RETRIES` (default 0 -> ~31s on 503 instead of 3m15s)
+        and streams output via `Popen` to immediately terminate on 412 / TooManyAssignmentsError.
+        """
         if tier == "G4" and self.g4_disabled:
             return None
         sess = f"{self.session_prefix}-{tier.lower()}-{int(time.time())}"
-        log(f"[ACQUIRE] Requesting {tier} session '{sess}' (timeout=360s)...")
+        t0 = time.monotonic()
+        log(f"[ACQUIRE] Requesting {tier} session '{sess}' (assign_retries={assign_retries})...")
+
+        env = os.environ.copy()
+        env["COLAB_CLI_ASSIGN_RETRIES"] = str(assign_retries)
+        env["COLAB_CLI_RETRY_BACKOFF"] = "5"
+        proc = subprocess.Popen(
+            [COLAB_BIN, "new", "--gpu", tier, "-s", sess],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        output_lines: list[str] = []
+        early_abort: str | None = None
+        assert proc.stdout is not None
+        deadline = t0 + (90 + assign_retries * 90)
         try:
-            res = run_colab(["new", "--gpu", tier, "-s", sess], timeout=420)
+            for raw_line in proc.stdout:
+                output_lines.append(raw_line)
+                low = raw_line.lower()
+                if "toomanyassignmentserror" in low or "412" in low:
+                    early_abort = "CONCURRENT_LIMIT"
+                    proc.terminate()
+                    break
+                if time.monotonic() > deadline:
+                    early_abort = "TIMEOUT"
+                    proc.terminate()
+                    break
+            proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            log(f"[ACQUIRE] {tier} timed out.")
+            proc.kill()
+            proc.wait()
+            log(f"[ACQUIRE] {tier} timed out after {time.monotonic() - t0:.1f}s.")
             return None
 
-        combined = f"{res.stdout}\n{res.stderr}"
-        if res.returncode != 0:
+        elapsed = time.monotonic() - t0
+        combined = clean_colab_output("".join(output_lines))
+        tail_msg = combined[-240:].replace("\n", " | ") if combined else "(no output)"
+
+        if early_abort == "CONCURRENT_LIMIT":
+            log(f"[ACQUIRE] Concurrent assignment limit on {tier} ({elapsed:.1f}s): {tail_msg}")
+            return "CONCURRENT_LIMIT"
+        if early_abort == "TIMEOUT":
+            log(f"[ACQUIRE] {tier} exceeded deadline ({elapsed:.1f}s): {tail_msg}")
+            return None
+
+        if proc.returncode != 0:
             if is_fatal_error(combined):
                 if tier == "G4":
-                    log(f"[ACQUIRE] G4 entitlement/fatal error; disabling G4 tier for this run: {combined.strip()[:200]}")
+                    log(f"[ACQUIRE] G4 entitlement/fatal error ({elapsed:.1f}s); disabling G4: {tail_msg}")
                     self.g4_disabled = True
                     return None
-                raise RuntimeError(f"Fatal Colab account error on {tier}: {combined.strip()[:300]}")
+                raise RuntimeError(f"Fatal Colab account error on {tier}: {tail_msg}")
             if is_concurrent_limit(combined):
-                log(f"[ACQUIRE] Concurrent session limit on {tier}: {combined.strip()[:160]}")
+                log(f"[ACQUIRE] Concurrent session limit on {tier} ({elapsed:.1f}s): {tail_msg}")
                 return "CONCURRENT_LIMIT"
-            log(f"[ACQUIRE] {tier} unavailable: {combined.strip()[:180]}")
+            log(f"[ACQUIRE] {tier} unavailable ({elapsed:.1f}s): {tail_msg}")
             return None
 
         self.register_session(sess)
@@ -448,14 +535,24 @@ class Novel2ComicOrchestrator:
         while not self.stop_requested.is_set():
             round_num += 1
             tiers = ["A100", "L4"] if self.g4_disabled else ["A100", "G4", "L4"]
-            log(f"[ACQUIRE] Round {round_num} (order: {' -> '.join(tiers)}, T4 excluded)...")
+            active = self.check_active_assignments()
+            log(f"[ACQUIRE] Round {round_num} (order: {' -> '.join(tiers)}, T4 excluded, active_assignments={active})...")
+            hit_concurrent = False
             for tier in tiers:
-                sess = self.try_acquire_tier(tier)
-                if sess and sess != "CONCURRENT_LIMIT":
+                sess = self.try_acquire_tier(tier, assign_retries=0)
+                if sess == "CONCURRENT_LIMIT":
+                    hit_concurrent = True
+                    log(f"[ACQUIRE] Short-circuiting round {round_num} due to CONCURRENT_LIMIT.")
+                    break
+                if sess:
                     return sess, tier
-                time.sleep(5)
-            backoff = 45 + random.randint(-15, 15)
-            log(f"[ACQUIRE] No A100/G4/L4 available in round {round_num}; sleeping {backoff}s...")
+                time.sleep(3)
+            if hit_concurrent:
+                backoff = random.randint(120, 180)
+                log(f"[ACQUIRE] Concurrent limit hit; backing off {backoff}s before next round...")
+            else:
+                backoff = 45 + random.randint(-15, 15)
+                log(f"[ACQUIRE] No A100/G4/L4 available in round {round_num}; sleeping {backoff}s...")
             time.sleep(backoff)
         raise RuntimeError("Stop requested before GPU acquired.")
 
