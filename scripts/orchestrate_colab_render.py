@@ -86,11 +86,12 @@ def log(msg: str) -> None:
 
 
 def verify_png_bytes(path: Path) -> bool:
-    """Pure-stdlib PNG integrity verification (magic header + IEND trailer + size)."""
+    """Pure-stdlib PNG integrity verification (magic header + IEND trailer + non-black size)."""
     if not path.exists():
         return False
     size = path.stat().st_size
-    if size < 128:
+    # A real 1024x1024 / 1280x768 rendered PNG is hundreds of KB; < 10 KB indicates solid black/NaN
+    if size < 10_000:
         return False
     with open(path, "rb") as f:
         header = f.read(8)
@@ -613,15 +614,23 @@ class Novel2ComicOrchestrator:
         log(f"[SETUP] Syncing repo & installing dependencies on {session}...")
         setup_code = f"""
 import os, shutil, subprocess, sys
+def _run_stream(cmd):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for ln in p.stdout:
+        print(ln, end='', flush=True)
+    rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f'Command failed (rc={{rc}}): {{cmd}}')
+
 os.makedirs({remote_proj!r} + '/anchors', exist_ok=True)
 os.makedirs({remote_proj!r} + '/panels', exist_ok=True)
 os.makedirs({remote_proj!r} + '/pages', exist_ok=True)
 repo = {REMOTE_REPO_DIR!r}
 print('[setup] syncing git repo...', flush=True)
 if os.path.exists(os.path.join(repo, '.git')):
-    subprocess.run(['git', '-C', repo, 'pull', '--ff-only'], check=True)
+    _run_stream(['git', '-C', repo, 'pull', '--ff-only'])
 else:
-    subprocess.run(['git', 'clone', '--depth', '1', {self.repo_url!r}, repo], check=True)
+    _run_stream(['git', 'clone', '--depth', '1', {self.repo_url!r}, repo])
 req = os.path.join(repo, 'requirements-colab.txt')
 uv_bin = shutil.which('uv')
 if uv_bin:
@@ -630,7 +639,7 @@ if uv_bin:
 else:
     print('[setup] installing deps via pip...', flush=True)
     cmd = [sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--upgrade-strategy', 'only-if-needed', '-r', req]
-subprocess.run(cmd, check=True)
+_run_stream(cmd)
 print('SETUP_DONE', flush=True)
 """
         with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
@@ -734,13 +743,28 @@ cmd = [
     '--stop-sentinel', {REMOTE_SENTINEL!r},
     '--emit-events',
 ]
-proc = subprocess.run(cmd, cwd={REMOTE_REPO_DIR!r}, env=env)
-if os.path.exists(tok_file):
-    try:
-        os.remove(tok_file)
-    except OSError:
-        pass
-sys.exit(proc.returncode)
+try:
+    proc = subprocess.Popen(
+        cmd,
+        cwd={REMOTE_REPO_DIR!r},
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end='', flush=True)
+    rc = proc.wait()
+finally:
+    if os.path.exists(tok_file):
+        try:
+            os.remove(tok_file)
+        except OSError:
+            pass
+if rc != 0:
+    raise RuntimeError(f'stage3_render exited with code {{rc}}')
 """
         with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
             tf.write(remote_code)
@@ -843,12 +867,14 @@ sys.exit(proc.returncode)
         try:
             next_session: tuple[str, str] | None = None
             next_order = "forward"
+            zero_progress_streak = 0
 
             while not self.stop_requested.is_set():
                 rem = self.remaining_panel_ids()
                 if not rem:
                     log("All panels are already verified locally!")
                     break
+                before_done_count = len(self.completed_panel_ids())
 
                 if next_session is not None:
                     session, tier = next_session
@@ -904,10 +930,22 @@ sys.exit(proc.returncode)
                     break
 
                 # Disconnect or partial failure -> stop session and re-enter acquisition loop
-                log(f"[RECOVER] Session {session} ended (rc={rc}) with {len(self.remaining_panel_ids())} panels left; recovering...")
+                after_done_count = len(self.completed_panel_ids())
+                if after_done_count > before_done_count:
+                    zero_progress_streak = 0
+                else:
+                    zero_progress_streak += 1
+                log(
+                    f"[RECOVER] Session {session} ended (rc={rc}) with {len(self.remaining_panel_ids())} "
+                    f"panels left (progress={after_done_count - before_done_count}, zero_streak={zero_progress_streak})..."
+                )
                 self.stop_session(session)
                 if poller_thread is not None:
                     poller_thread.join(timeout=5)
+                if zero_progress_streak >= 3:
+                    raise RuntimeError(
+                        f"Circuit breaker tripped: {zero_progress_streak} consecutive GPU sessions made 0 panel progress. Stopping to prevent compute-unit waste."
+                    )
                 time.sleep(15)
 
             self.all_done_event.set()

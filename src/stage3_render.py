@@ -482,6 +482,12 @@ def run_stage3(
                     "characters_present": panel.characters_present,
                 },
             )
+            if not mock:
+                extrema = image.convert("L").getextrema()
+                if extrema[1] - extrema[0] < 4:
+                    raise RuntimeError(
+                        f"Rendered image is blank/solid (luminance extrema={extrema}); likely fp16 NaN overflow."
+                    )
             atomic_save_image(output_path, image)
             checkpoint.mark_done(panel.panel_id, content_hash, output_path)
             stats.rendered += 1
