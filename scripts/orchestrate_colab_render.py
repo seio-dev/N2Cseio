@@ -608,25 +608,62 @@ class Novel2ComicOrchestrator:
         raise RuntimeError("Stop requested before GPU acquired.")
 
     def prepare_session(self, session: str) -> None:
-        """Upload inputs + sync repo + install Colab deps (without pinning old torch for G4)."""
+        """Upload inputs + sync repo + install Colab deps (streaming output, uv-first)."""
         remote_proj = f"{REMOTE_WS_DIR}/projects/{self.project}"
         log(f"[SETUP] Syncing repo & installing dependencies on {session}...")
         setup_code = f"""
-import os, subprocess, sys
+import os, shutil, subprocess, sys
 os.makedirs({remote_proj!r} + '/anchors', exist_ok=True)
 os.makedirs({remote_proj!r} + '/panels', exist_ok=True)
 os.makedirs({remote_proj!r} + '/pages', exist_ok=True)
 repo = {REMOTE_REPO_DIR!r}
+print('[setup] syncing git repo...', flush=True)
 if os.path.exists(os.path.join(repo, '.git')):
     subprocess.run(['git', '-C', repo, 'pull', '--ff-only'], check=True)
 else:
     subprocess.run(['git', 'clone', '--depth', '1', {self.repo_url!r}, repo], check=True)
-subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', os.path.join(repo, 'requirements-colab.txt')], check=True)
+req = os.path.join(repo, 'requirements-colab.txt')
+uv_bin = shutil.which('uv')
+if uv_bin:
+    print('[setup] installing deps via uv pip...', flush=True)
+    cmd = [uv_bin, 'pip', 'install', '--system', '-r', req]
+else:
+    print('[setup] installing deps via pip...', flush=True)
+    cmd = [sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--upgrade-strategy', 'only-if-needed', '-r', req]
+subprocess.run(cmd, check=True)
 print('SETUP_DONE', flush=True)
 """
-        res = run_colab_exec(session, setup_code, exec_timeout=300, proc_timeout=360)
-        if res.returncode != 0 or "SETUP_DONE" not in res.stdout:
-            raise RuntimeError(f"Setup failed on {session}: {res.stdout[-400:]}\n{res.stderr[-400:]}")
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+            tf.write(setup_code)
+            tmp_script = Path(tf.name)
+        saw_done = False
+        tail_lines: list[str] = []
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                [COLAB_BIN, "exec", "-s", session, "--timeout", "0", "--file", str(tmp_script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if line:
+                    tail_lines.append(line)
+                    tail_lines = tail_lines[-20:]
+                    if line == "SETUP_DONE":
+                        saw_done = True
+                    log(f"[SETUP:{session}] {line}")
+                if time.monotonic() - t0 > 600:
+                    proc.terminate()
+                    raise RuntimeError(f"Setup exceeded 600s deadline on {session}")
+            rc = proc.wait(timeout=30)
+            if rc != 0 or not saw_done:
+                raise RuntimeError(f"Setup failed on {session} (rc={rc}): {' | '.join(tail_lines[-5:])}")
+        finally:
+            tmp_script.unlink(missing_ok=True)
 
         # Upload storyboard.json, current manifest.json (if present), and all required anchor images
         uploads: list[tuple[Path, str]] = [
@@ -822,7 +859,15 @@ sys.exit(proc.returncode)
                     self.state_label = "acquiring_gpu"
                     self.write_status()
                     session, tier = self.acquire_gpu()
-                    self.prepare_session(session)
+                    try:
+                        self.prepare_session(session)
+                    except Exception as exc:
+                        log(f"[RECOVER] Setup failed on {session}: {exc}; stopping and retrying...")
+                        self.last_error = str(exc)
+                        self.write_status()
+                        self.stop_session(session)
+                        time.sleep(15)
+                        continue
                     next_order = "forward"
 
                 self.current_session = session
