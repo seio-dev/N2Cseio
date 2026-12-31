@@ -401,10 +401,12 @@ class Novel2ComicOrchestrator:
     def probe_session(self, session: str) -> tuple[str | None, bool]:
         """Verify live session GPU tier (A100/G4/L4) and whether job dirs exist."""
         code = (
-            "import os, torch; "
-            "avail = torch.cuda.is_available(); "
-            "name = torch.cuda.get_device_name(0) if avail else 'NONE'; "
-            "vram = torch.cuda.get_device_properties(0).total_memory / (1024**3) if avail else 0; "
+            "import os, subprocess; "
+            "r = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'], capture_output=True, text=True); "
+            "line = r.stdout.strip().splitlines()[0] if (r.returncode == 0 and r.stdout.strip()) else ''; "
+            "parts = [x.strip() for x in line.split(',')]; "
+            "name = parts[0] if len(parts) >= 2 else 'NONE'; "
+            "vram = float(parts[1]) / 1024.0 if len(parts) >= 2 else 0.0; "
             f"os.makedirs('{REMOTE_WS_DIR}/projects/{self.project}/anchors', exist_ok=True); "
             f"os.makedirs('{REMOTE_WS_DIR}/projects/{self.project}/panels', exist_ok=True); "
             f"os.makedirs('{REMOTE_WS_DIR}/projects/{self.project}/pages', exist_ok=True); "
@@ -412,7 +414,7 @@ class Novel2ComicOrchestrator:
             "print(f'PROBE_OK|{name}|{vram:.1f}|{unpacked}')"
         )
         try:
-            res = run_colab_exec(session, code, exec_timeout=90, proc_timeout=120)
+            res = run_colab_exec(session, code, exec_timeout=150, proc_timeout=180)
         except Exception as exc:
             log(f"[PROBE] {session} failed: {exc}")
             return None, False
